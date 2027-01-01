@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "zenshi-prompt-enhancer",
   "name": "提示词增强",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "l0yce",
   "license": "MIT",
   "apiVersion": "1.0",

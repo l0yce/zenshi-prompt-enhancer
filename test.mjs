@@ -92,6 +92,40 @@ test('再次点击取消，迟到回复不回填，也不重复调用模型', as
   assert.equal(p.calls.length, 2);
 });
 
+test('固定魔法棒关联菜单设置；空稿、有选区和增强中打开设置均不触发改写', async t => {
+  const { promise, resolve } = Promise.withResolvers();
+  const p = setup(t, () => promise);
+  const action = p.actions.get('enhance');
+  assert.equal(action.settingsActionId, 'settings');
+  assert.equal(action.hideMenuWhenPinned, true);
+  const settings = p.actions.get(action.settingsActionId);
+  assert.equal(settings.placement, 'menu');
+  assert.equal(settings.defaultPinned, false);
+  assert.notEqual(settings.hideMenuWhenPinned, true);
+  const selected = { ...draft('前文 优化 后文', 3, 5), sessionId: 'desktop' };
+  const open = async d => {
+    const panel = await settings.onTrigger(d);
+    assert.equal(panel.action, 'openPanel');
+    assert.equal(panel.html, p.page.html);
+  };
+  p.config.includeRecentContext = true;
+  let reads = 0;
+  p.session.getMessages = async () => { reads++; return []; };
+  await open(draft(''));
+  await open(selected);
+  assert.equal(reads, 0);
+  assert.equal(p.calls.length, 0);
+  const pending = p.generate(selected);
+  await new Promise(done => setImmediate(done));
+  await open(selected);
+  assert.equal(reads, 1);
+  assert.equal(p.calls.length, 1);
+  resolve({ ok: true, text: '改进性能' });
+  const result = await pending;
+  assert.equal(result.action, 'replaceSelection');
+  assert.equal(result.text, '改进性能');
+});
+
 test('空草稿只打开设置，测试连接不使用草稿、不自动保存', async t => {
   const p = setup(t);
   for (const text of ['', '  ']) {

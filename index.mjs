@@ -233,11 +233,13 @@ export default function activate(ctx) {
     }
   }
 
+  // 保留 settings 动作名，未转发菜单字段的桌面版也能按名称关联设置。
+  const pinnedMenu = { settingsActionId: 'settings', hideMenuWhenPinned: true };
   ui.registerComposerAction({
     id: 'enhance', label: '增强提示词', icon: 'wand',
-    placement: 'toolbar-left', defaultPinned: true,
+    placement: 'toolbar-left', defaultPinned: true, ...pinnedMenu,
     loadingLabel: '增强中·点取消', allowConcurrent: true,
-    tooltip: '增强选区或整份草稿，再点取消。空输入框点击可设置模型。', onTrigger: generate,
+    tooltip: '增强选区或整份草稿，再点取消。空稿点击或从右键菜单打开设置。', onTrigger: generate,
   });
   ui.registerComposerAction({
     id: 'settings', label: '提示词增强设置', icon: 'wrench', placement: 'menu',
