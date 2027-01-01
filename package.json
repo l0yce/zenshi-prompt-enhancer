@@ -1,0 +1,19 @@
+{
+  "name": "zenshi-prompt-enhancer",
+  "version": "0.4.0",
+  "description": "一键增强选区或整份草稿，可选择增强模型、附带最近 1～4 轮问答。结果可检查，不自动发送。",
+  "author": "l0yce",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/l0yce/zenshi-prompt-enhancer.git"
+  },
+  "private": true,
+  "type": "module",
+  "main": "index.mjs",
+  "files": ["index.mjs", "settings.mjs", "zenshi-plugin.json", "docs/screenshots"],
+  "scripts": {
+    "build": "node --check index.mjs && node --check settings.mjs",
+    "test": "node --test test.mjs"
+  }
+}

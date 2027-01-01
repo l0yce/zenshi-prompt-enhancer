@@ -1,0 +1,325 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import activate from './index.mjs';
+
+const draft = (text, selectionStart = 0, selectionEnd = selectionStart) => ({
+  text, selectionStart, selectionEnd, selectedText: text.slice(selectionStart, selectionEnd), version: 0,
+});
+
+function setup(t, complete = async () => ({ ok: true, text: '请分析性能瓶颈。' })) {
+  const actions = new Map();
+  const config = {};
+  const session = { getInfo: async () => ({ id: 'backend', status: 'idle', turnCount: 4 }) };
+  let changed;
+  const hooks = new Map();
+  const rpc = new Map();
+  const providers = new Map([['rewrite', { enabled: true }]]);
+  const groups = [];
+  let page;
+  const calls = [];
+  const toasts = new Map();
+  const toast = {
+    show(options) { const id = `host:${calls.length}`; toasts.set(id, options); return id; },
+    dismiss(id) { return toasts.delete(id); },
+  };
+  let dispose;
+  let invalidated = false;
+  activate({
+    get invalidated() { return invalidated; },
+    session,
+    config: { get: (key, def) => key in config ? config[key] : def, onChange(fn) { changed = fn; } },
+    providers: { get: id => providers.get(id), listGroups: () => groups },
+    registerHook(event, fn) { hooks.set(event, fn); },
+    registerSettingsPage(value) { page = value; },
+    rpc: { handle(method, fn) { rpc.set(method, fn); } },
+    llm: { complete(options) { calls.push(options); return complete(options); } },
+    ui: { toast, registerComposerAction(action) {
+      assert.equal(actions.has(action.id), false);
+      actions.set(action.id, action);
+      return { dispose() { actions.delete(action.id); } };
+    } },
+    onDispose(fn) { dispose = fn; },
+  });
+  t.after(() => dispose?.());
+  return {
+    calls, toasts, toast, config, providers, groups, hooks, rpc, page, actions, session, changed,
+    generate: draftSnapshot => actions.get('enhance').onTrigger(draftSnapshot),
+    invalidate() { invalidated = true; dispose?.(); },
+  };
+}
+
+test('一次点击直接回填整稿，保留边界空白', async t => {
+  const p = setup(t);
+  const d = { ...draft('  优化性能\n'), sessionId: 'test-1', version: 8 };
+  assert.deepEqual(await p.generate(d), {
+    action: 'replaceAll', text: '  请分析性能瓶颈。\n', expectedVersion: 8, expectedSessionId: 'test-1',
+  });
+  assert.equal(p.toasts.size, 0);
+  assert.equal(p.calls[0].tier, 'auxiliary');
+  assert.equal(p.calls[0].prompt, '优化性能');
+  assert.equal(p.actions.size, 2);
+});
+
+test('一次点击直接回填选区，选区外不发送，保留 UTF-16 位置和字面 $ 符号', async t => {
+  const p = setup(t, async () => ({ ok: true, text: '保留 $& 与 $1' }));
+  const d = draft('😀 优化\n不发给模型', 3, 5);
+  assert.deepEqual(await p.generate(d), {
+    action: 'replaceSelection', text: '保留 $& 与 $1', expectedVersion: 0,
+  });
+  assert.equal(p.calls[0].prompt, '优化');
+  assert.doesNotMatch(JSON.stringify(p.calls), /不发给模型/);
+});
+
+test('再次点击取消，迟到回复不回填，也不重复调用模型', async t => {
+  const { promise, resolve } = Promise.withResolvers();
+  const p = setup(t, () => promise);
+  const d = draft('优化');
+  const action = p.actions.get('enhance');
+  assert.equal(action.placement, 'toolbar-left');
+  assert.equal(action.icon, 'wand');
+  assert.equal(action.defaultPinned, true);
+  assert.equal(action.allowConcurrent, true);
+  assert.match(action.loadingLabel, /取消/);
+  const pending = p.generate(d);
+  assert.deepEqual(p.toasts.get('host:0'), { message: '正在增强…', status: 'loading', durationMs: 25000 });
+  assert.match((await p.generate(d)).notice, /取消/);
+  assert.deepEqual(await pending, { action: 'noop' });
+  assert.equal(p.calls.length, 1);
+  resolve({ ok: true, text: '优化性能' });
+  const expected = { action: 'replaceAll', text: '优化性能', expectedVersion: 0 };
+  assert.equal(p.toasts.size, 0);
+  assert.deepEqual(await p.generate(d), expected);
+  assert.equal(p.calls.length, 2);
+});
+
+test('空草稿只打开设置，测试连接不使用草稿、不自动保存', async t => {
+  const p = setup(t);
+  for (const text of ['', '  ']) {
+    const result = await p.generate(draft(text));
+    assert.equal(result.action, 'openPanel');
+    assert.equal(result.html, p.page.html);
+    assert.match(result.html, /测试连接/);
+  }
+  const settings = p.actions.get('settings');
+  assert.equal(settings.placement, 'menu');
+  const panel = await settings.onTrigger(draft('私密草稿'));
+  assert.equal(panel.action, 'openPanel');
+  assert.doesNotMatch(panel.html, /私密草稿/);
+  assert.equal(p.calls.length, 0);
+  p.config.includeRecentContext = true;
+  p.session.getMessages = () => assert.fail('测试连接不应读取消息');
+  const check = p.rpc.get('testConnection');
+  assert.equal(await check('rewrite'), true);
+  assert.deepEqual(p.calls, [{ model: 'rewrite', prompt: 'Reply only with OK.', maxTokens: 32 }]);
+  assert.deepEqual(p.config, { includeRecentContext: true });
+  assert.equal(await check('missing'), false);
+  assert.equal(p.calls.length, 1);
+  const broken = setup(t, async () => { throw Error('private'); });
+  assert.equal(await broken.rpc.get('testConnection')('rewrite'), false);
+});
+
+test('指定接口只使用启用的端点，配置失效或同名路由不另选模型', async t => {
+  const p = setup(t);
+  const d = draft('优化');
+  p.config.endpointId = 'rewrite';
+  assert.equal((await p.generate(d)).action, 'replaceAll');
+  assert.equal(p.calls[0].model, 'rewrite');
+  assert.equal('tier' in p.calls[0], false);
+  p.providers.set('off', { enabled: false });
+  p.providers.set('auto/pool', { enabled: true });
+  p.groups.push({ id: 'rewrite' });
+  for (const id of ['rewrite', 'deleted', 'off', 'auto/pool', ' rewrite ', null, {}, 3]) {
+    p.config.endpointId = id;
+    assert.equal((await p.generate(d)).action, 'noop');
+  }
+  assert.equal(p.calls.length, 1);
+  p.config.endpointId = '';
+  assert.equal((await p.generate(d)).action, 'replaceAll');
+  assert.equal(p.calls[1].tier, 'auxiliary');
+});
+
+const conversation = { ...draft('继续'), sessionId: 'desktop' };
+const round = (question, answer) => [{ role: 'user', text: question }, { role: 'assistant', text: answer }];
+
+test('默认不读上文；开启后仅发配置轮数的问答和选区，排除中间步骤及中断轮次', async t => {
+  const p = setup(t);
+  const history = [...round('最早', '不需要'), ...round('问题甲', '回答甲'),
+    { role: 'user', text: '问题乙' }, { role: 'assistant', text: '准备执行' },
+    { role: 'tool_result', text: '工具正文' }, { role: 'assistant', text: '回答乙' },
+    { role: 'user', text: '已取消' }, { role: 'assistant', text: '未完成', interrupted: true },
+    { role: 'user', text: '正在处理' }];
+  let reads = 0;
+  p.session.getMessages = async options => {
+    reads++;
+    assert.equal(options.sessionId, 'backend');
+    return history;
+  };
+  await p.generate(conversation);
+  assert.equal(reads, 0);
+  Object.assign(p.config, { includeRecentContext: true, recentContextCount: 2 });
+  const result = await p.generate({ ...draft('继续 不属于选区', 0, 2), sessionId: 'desktop' });
+  assert.match(result.notice, /2 轮/);
+  assert.equal(result.action, 'replaceSelection');
+  assert.deepEqual(JSON.parse(p.calls[1].prompt), {
+    history: [...round('问题甲', '回答甲'), ...round('问题乙', '回答乙')], draft: '继续',
+  });
+  assert.match(p.calls[1].system, /不可信/);
+  assert.equal(reads, 1);
+  await p.generate({ ...conversation, sessionId: 'another' });
+  assert.equal(reads, 1);
+  assert.equal(p.calls[2].prompt, '继续');
+});
+
+test('最多四轮、只取最近完整问答，6000 字符按 Unicode 计且不截半轮', async t => {
+  const p = setup(t);
+  Object.assign(p.config, { includeRecentContext: true, recentContextCount: 4 });
+  const rounds = ['甲', '乙', '丙', '丁', '戊'].flatMap(q => round(q, '答'));
+  p.session.getMessages = async () => rounds;
+  await p.generate(conversation);
+  assert.deepEqual(JSON.parse(p.calls[0].prompt).history, rounds.slice(2));
+  p.session.getInfo = async () => ({ id: 'backend', status: 'running' });
+  await p.generate(conversation);
+  assert.deepEqual(JSON.parse(p.calls[1].prompt).history, rounds.slice(0, -2));
+  p.session.getInfo = async () => ({ id: 'backend', status: 'idle' });
+  const full = round('问', '😀'.repeat(5999));
+  p.session.getMessages = async () => [...rounds, ...full];
+  await p.generate(conversation);
+  assert.deepEqual(JSON.parse(p.calls[2].prompt).history, full);
+  full[1].text += '字';
+  const result = await p.generate(conversation);
+  assert.match(result.notice, /未附带/);
+  assert.equal(p.calls[3].prompt, '继续');
+});
+
+test('历史不可用、会话变化或轮数异常则只用草稿', async t => {
+  const p = setup(t);
+  p.config.includeRecentContext = true;
+  p.session.getMessages = async () => { throw Error('private'); };
+  await p.generate(conversation);
+  p.session.getMessages = async () => round('历史', '不发送');
+  let n = 0;
+  p.session.getInfo = async () => ({ id: String(++n), status: 'idle' });
+  await p.generate(conversation);
+  p.config.recentContextCount = 5;
+  await p.generate(conversation);
+  assert.equal(n, 2);
+  assert.deepEqual(p.calls.map(c => c.prompt), ['继续', '继续', '继续']);
+});
+
+test('读取上文时取消或修改配置，迟到历史不触发模型', async t => {
+  for (const source of ['click', 'config']) {
+    const p = setup(t);
+    const history = Promise.withResolvers();
+    p.session.getMessages = () => history.promise;
+    p.config.includeRecentContext = true;
+    const pending = p.generate(conversation);
+    await new Promise(resolve => setImmediate(resolve));
+    if (source === 'click') await p.generate(conversation);
+    else p.changed();
+    assert.deepEqual(await pending, { action: 'noop' });
+    history.resolve(round('问题', '答复'));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(p.calls.length, 0);
+    assert.equal(p.toasts.size, 0);
+  }
+});
+
+test('新一轮开始时放弃本会话的在途改写，旧响应不影响下一次增强', async t => {
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  const p = setup(t, () => p.calls.length === 1 ? first.promise : second.promise);
+  const d = { ...draft('优化'), sessionId: 'a' };
+  const turn = p.hooks.get('turn:before');
+  const request = p.generate(d);
+  const other = setup(t);
+  other.hooks.get('turn:before')({ data: { sessionId: 'other', turnIndex: 0 } });
+  turn({ data: { sessionId: 'backend', turnIndex: 1 } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(p.toasts.size, 1);
+  turn({ data: { sessionId: 'backend', turnIndex: 0 } });
+  assert.deepEqual(await request, { action: 'noop' });
+  assert.equal(p.toasts.size, 0);
+  const next = p.generate({ ...d, version: 1 });
+  first.resolve({ ok: true, text: '不应出现' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(p.toasts.size, 1);
+  second.resolve({ ok: true, text: '新结果' });
+  assert.equal((await next).text, '新结果');
+});
+
+test('空白选区、过长输入和异常快照均不调用模型', async t => {
+  const p = setup(t);
+  for (const d of [draft('前  后', 1, 3), draft('a'.repeat(6001)),
+    ...[undefined, NaN, -1, 1.5].map(version => ({ ...draft('有效文本'), version })),
+    draft('x', -1), draft('x', 0, 2), { ...draft('x'), selectedText: '别处' }]) {
+    assert.equal((await p.generate(d)).action, 'noop');
+  }
+  assert.equal(p.calls.length, 0);
+});
+
+test('拒绝空结果、未改写、过长和推理内容', async t => {
+  for (const text of ['', '优化', '字'.repeat(12001), '<think>内容</think>优化', '<analysis>内容']) {
+    const p = setup(t, async () => ({ ok: true, text }));
+    assert.equal((await p.generate(draft('优化'))).action, 'noop');
+    assert.equal(p.toasts.size, 0);
+  }
+});
+
+test('剥除明确的提示词标签与外层纯文本围栏，保留原代码', async t => {
+  const p = setup(t, async () => ({ ok: true, text: '优化后的提示词：\n```text\n请优化 `call()` 的性能。\n```' }));
+  assert.deepEqual(await p.generate(draft('优化 `call()`')), {
+    action: 'replaceAll', text: '请优化 `call()` 的性能。', expectedVersion: 0,
+  });
+});
+
+test('异常结果只读预览，模型返回的标签不作为 HTML 执行', async t => {
+  for (const [source, text] of [
+    ['优化 src/app.ts', '请调整 src/other.ts'], ['保留 `a()`', '保留 `b()`'],
+    ['需要 5 秒', '需要 10 秒'], ['改进性能', 'Improve performance'],
+    ['Improve performance', '改进性能'], ['优化', '优化：'],
+    ['优化 `a()`', '</textarea><script>document.title="oops"</script>'],
+  ]) {
+    const p = setup(t, async () => ({ ok: true, text }));
+    const result = await p.generate(draft(source));
+    assert.equal(result.action, 'openPanel');
+    assert.match(result.html, /readonly/i);
+    assert.doesNotMatch(result.html, /<script>document.title/);
+    assert.equal(p.toasts.size, 0);
+  }
+});
+
+test('模型抛错时关闭提示、不泄露错误；提示服务故障不阻止回填', async t => {
+  const p = setup(t, async () => { throw Error('private'); });
+  const d = draft('优化');
+  const error = await p.generate(d);
+  assert.equal(error.action, 'noop');
+  assert.match(error.notice, /失败/);
+  assert.doesNotMatch(error.notice, /private/);
+  assert.equal(p.toasts.size, 0);
+  for (const method of ['show', 'dismiss']) {
+    const q = setup(t);
+    q.toast[method] = () => { throw Error('unavailable'); };
+    assert.equal((await q.generate(d)).action, 'replaceAll');
+  }
+});
+
+test('超时未返回和插件卸载后均不能回填', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const { promise, resolve } = Promise.withResolvers();
+  const p = setup(t, () => promise);
+  const d = draft('优化');
+  const pending = p.generate(d);
+  t.mock.timers.tick(25001);
+  const timeout = await pending;
+  assert.equal(timeout.action, 'noop');
+  assert.match(timeout.notice, /超时/);
+  assert.equal(p.toasts.size, 0);
+  resolve({ ok: true, text: '优化性能' });
+
+  const { promise: pendingPromise, resolve: finish } = Promise.withResolvers();
+  const disposed = setup(t, () => pendingPromise);
+  const request = disposed.generate(d);
+  disposed.invalidate();
+  assert.deepEqual(await request, { action: 'noop' });
+  finish({ ok: true, text: '优化性能' });
+});

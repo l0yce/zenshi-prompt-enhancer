@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "zenshi-prompt-enhancer",
+  "name": "提示词增强",
+  "version": "0.4.0",
+  "publisher": "l0yce",
+  "license": "MIT",
+  "apiVersion": "1.0",
+  "engines": { "zenshi": ">=0.1.33 <1.0.0" },
+  "kind": "code",
+  "entry": "index.mjs",
+  "description": "一键增强选区或整份草稿，可选择增强模型、附带最近 1～4 轮问答。结果可检查，不自动发送。"
+}
