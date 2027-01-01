@@ -170,6 +170,51 @@ test('默认不读上文；开启后仅发配置轮数的问答和选区，排�
   assert.equal(p.calls[2].prompt, '继续');
 });
 
+test('上文中的完整版本号可以补入原稿，未附带的轮次不能作为依据', async t => {
+  const text = '把仓库设为公开，然后发布v0.4.0 Release 并上传安装包吧';
+  const p = setup(t, async () => ({ ok: true, text }));
+  const d = { ...draft('公开，上传吧'), sessionId: 'desktop' };
+  p.session.getMessages = async () => [...round('进度？', '已准备 `v0.4.0`。'), ...round('下一步？', '等待确认。')];
+  assert.equal((await p.generate(d)).action, 'openPanel');
+  p.config.includeRecentContext = true;
+  assert.equal((await p.generate(d)).action, 'openPanel');
+  p.config.recentContextCount = 2;
+  const result = await p.generate(d);
+  assert.equal(result.action, 'replaceAll');
+  assert.equal(result.text, text);
+  assert.equal((await p.generate({ ...d, sessionId: 'other' })).action, 'openPanel');
+});
+
+test('选区可补入上文中的仓库、路径和版本，标记内部的数字不干扰原稿数字', async t => {
+  const text = '请在 5 秒内把 `team2/demo` 的 v1.2.3 上传到dist/demo2.zip后确认。';
+  const p = setup(t, async () => ({ ok: true, text }));
+  p.config.includeRecentContext = true;
+  p.session.getMessages = async () => round('仓库 team2/demo，版本 v1.2.3', '目标是 `dist/demo2.zip`。');
+  const selected = '5 秒内上传';
+  const result = await p.generate({ ...draft(selected + ' 其他', 0, selected.length), sessionId: 'desktop' });
+  assert.equal(result.action, 'replaceSelection');
+  assert.equal(result.text, text);
+});
+
+test('有上文也不能替换或重复原标记、改数字顺序、猜版本或引入代码和链接', async t => {
+  for (const [source, text] of [
+    ['上传', '上传 v0.4.1'], ['上传', '上传 v0.4.0-rc.1'], ['上传', '上传 v0.4'],
+    ['上传', '上传 v0.4.0+patch.1'], ['上传', '上传 D:\\Docs\\总结.txt'], ['Upload', '上传 v0.4.0'],
+    ['上传', '上传 其他/demo.zip'], ['上传', '上传 org/demo2'], ['上传', '上传 src/app'],
+    ['上传', '上传 https://example.org'], ['上传', '上传 https://other.example.org'],
+    ['上传', '执行 `run()`'], ['上传 v0.3.0', '上传 v0.4.0'], ['上传 src/old.ts', '上传 src/app.ts'],
+    ['上传 src/app.ts', '上传文件'], ['上传 src/app.ts', '上传 src/app.ts 和 src/app.ts'],
+    ['上传，等 5 秒', '上传 v0.4.0，等 10 秒'], ['按 1、2 上传', '按 2、1 上传 v0.4.0'],
+  ]) {
+    const p = setup(t, async () => ({ ok: true, text }));
+    p.config.includeRecentContext = true;
+    p.session.getMessages = async () => round('上传 org/demo 的 v0.4.0，目标是 目录/demo.zip。',
+      '用 `run()` 处理 src/app.ts 和 D:\\Docs\\文件.txt，等 10 秒。参考 https://example.org');
+    const result = await p.generate({ ...draft(source), sessionId: 'desktop' });
+    assert.equal(result.action, 'openPanel', `${source} → ${text}`);
+  }
+});
+
 test('最多四轮、只取最近完整问答，6000 字符按 Unicode 计且不截半轮', async t => {
   const p = setup(t);
   Object.assign(p.config, { includeRecentContext: true, recentContextCount: 4 });

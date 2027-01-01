@@ -60,11 +60,24 @@ function validSnapshot({ text, selectionStart: a, selectionEnd: b, selectedText 
     && a >= 0 && a <= b && b <= text.length && text.slice(a, b) === selectedText;
 }
 
+// 中文可紧邻 ASCII 路径（如「修改src/app.ts的注释」），也可能是独立的目录名或文件名。
+const PATH = /(?:[a-zA-Z]:|~|\.{1,2}|\b[\w.-]+|(?<!\p{L})\p{Script=Han}+|(?=\/))(?:[\\/](?:[\w.@+-]+|\p{Script=Han}+[\w.@+-]*))+[\\/]?/u;
+// 完整匹配点分文件名和版本号，包括预发布和构建后缀。
+const DOTTED = /\b[\w-]+(?:\.[\w-]+)+(?:\+[\w.-]+)?\b/;
+const WHOLE_REFERENCE = new RegExp(`^(?:${PATH.source}|${DOTTED.source})$`, 'u');
+const LITERALS = new RegExp([
+  /```[\s\S]*?```|`[^`\n]+`|https?:\/\/[^\s<>"，。；！？）]+|@[\w./\\-]+/,
+  PATH, DOTTED, /\b[a-z]+[A-Z]\w*\b|\b\w+_\w+\b/,
+].map(re => re.source).join('|'), 'gu');
+
+/** @param {string} token */
+const trimToken = token => token.replace(/[.,;:!?)\]}]+$/, '');
+/** @param {string} token */
+const unquote = token => token.replace(/^`([^`]+)`$/, '$1');
+
 /** @param {string} text */
 function literals(text) {
-  // 用完整的代码块、行内代码和技术标记做保守比对，不把路径前缀误当成完整路径。
-  const tokens = text.match(/```[\s\S]*?```|`[^`\n]+`|https?:\/\/[^\s<>"，。；！？）]+|@[\w./\\-]+|(?:[a-zA-Z]:[\\/]|~?\/|\b[\w.-]+[\\/])[\w.@/\\-]+|\b[\w-]+\.[a-zA-Z0-9]{1,12}\b|\b[a-z]+[A-Z]\w*\b|\b\w+_\w+\b/g) ?? [];
-  return tokens.map(t => t.replace(/[.,;:!?)\]}]+$/, '')).sort().join('\n');
+  return (text.match(LITERALS) ?? []).map(trimToken).sort();
 }
 
 /** @param {string} input @param {string} output */
@@ -78,16 +91,22 @@ function cleanOutput(input, output) {
   return text.trim();
 }
 
-/** @param {string} input @param {string} output */
-function reviewReason(input, output) {
+/** @param {string} input @param {string} output @param {{text: string}[]} history */
+function reviewReason(input, output, history) {
   if (/^(?:用户输入(?:的语言)?(?:是|为)|语言分析\s*[:：]|Language analysis\s*:|User input is in|Response must be in|Here is (?:the|your) (?:enhanced|optimized) prompt)/i.test(output)
     || /[:：]$/.test(output)) return '结果可能包含额外说明或没有写完';
-  if (literals(input) !== literals(output)) return '代码、路径、链接或关键标识符可能有变化';
+  const original = literals(input);
+  // 只在校验副本中略过本次上文能佐证的新增引用。原稿标记仍逐字、逐次检查。
+  const allowed = new Set(history.flatMap(({ text }) => literals(text).map(unquote))
+    .filter(t => WHOLE_REFERENCE.test(t) && !/^\d+\.\d+$/.test(t)));
+  for (const token of original) allowed.delete(unquote(token));
+  const checked = allowed.size ? output.replace(LITERALS, t => allowed.delete(unquote(trimToken(t))) ? ' ' : t) : output;
+  if (original.join('\n') !== literals(checked).join('\n')) return '代码、路径、链接或关键标识符可能有变化';
   const numbers = input.match(/\d+(?:\.\d+)*%?/g);
-  if (numbers && numbers.join('|') !== output.match(/\d+(?:\.\d+)*%?/g)?.join('|')) return '数字或顺序可能有变化';
+  if (numbers && numbers.join('|') !== checked.match(/\d+(?:\.\d+)*%?/g)?.join('|')) return '数字或顺序可能有变化';
   /** @param {string} text */
   const prose = text => text.replace(/```[\s\S]*?```|`[^`\n]*`|https?:\/\/\S+/g, '');
-  const from = prose(input), to = prose(output);
+  const from = prose(input), to = prose(checked);
   const han = /\p{Script=Han}/u, latin = /[a-z]/i;
   if ((han.test(from) && !han.test(to)) || (!han.test(from) && latin.test(from) && han.test(to) && !latin.test(to))) {
     return '结果语言可能与原稿不一致';
@@ -190,7 +209,7 @@ export default function activate(ctx) {
       if (!output || output === prompt || output.length > 12000 || /<(?:think|analysis)\b/i.test(output)) {
         return noop('未获得可用的改写，已保留原文。');
       }
-      const reason = reviewReason(prompt, output);
+      const reason = reviewReason(prompt, output, history);
       if (reason) return {
         action: 'openPanel', title: '检查增强结果', width: 540, height: 340,
         html: previewHtml(reason, output), ...(enabled ? { notice } : {}),

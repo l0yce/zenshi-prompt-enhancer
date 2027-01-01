@@ -1,6 +1,6 @@
 {
   "name": "zenshi-prompt-enhancer",
-  "version": "0.4.0",
+  "version": "0.1.0",
   "description": "一键增强选区或整份草稿，可选择增强模型、附带最近 1～4 轮问答。结果可检查，不自动发送。",
   "author": "l0yce",
   "license": "MIT",
