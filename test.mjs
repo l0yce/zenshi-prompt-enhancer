@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import activate from './index.mjs';
+import { modelOptions } from './settings.mjs';
 
 const draft = (text, selectionStart = 0, selectionEnd = selectionStart) => ({
   text, selectionStart, selectionEnd, selectedText: text.slice(selectionStart, selectionEnd), version: 0,
@@ -124,6 +125,61 @@ test('固定魔法棒关联菜单设置；空稿、有选区和增强中打开�
   const result = await pending;
   assert.equal(result.action, 'replaceSelection');
   assert.equal(result.text, '改进性能');
+});
+
+test('同名模型优先显示供应商，否则显示接口主机；只有来源也相同时才加 ID', () => {
+  const endpoint = { enabled: true, name: 'Model-A', model: 'model-a', protocol: 'openai-responses' };
+  const items = modelOptions([
+    { ...endpoint, id: 'ep-a', baseUrl: 'https://user:secret@api.one.example/v1?token=private#fragment' },
+    { ...endpoint, id: 'ep-b', baseUrl: 'https://two.example/v1' },
+    { ...endpoint, id: 'ep-c', name: 'model-a', baseUrl: 'https://TWO.example/other' },
+    { ...endpoint, id: 'ep-d', providerLabel: '  示例供应商  ', baseUrl: 'https://three.example/v1' },
+    { ...endpoint, id: 'ep-e', name: 'Model-A（别名）', baseUrl: 'http://localhost:8080/v1' },
+    { ...endpoint, id: 'ep-f', name: 'ep-f', baseUrl: 'invalid/private' },
+    { ...endpoint, id: 'ep-g', baseUrl: 'file:///private' },
+    { ...endpoint, id: 'ep-off', enabled: false, baseUrl: 'https://api.one.example' },
+    { ...endpoint, id: 'group/pool' }, { ...endpoint, id: 'auto/pool' },
+  ]);
+  assert.deepEqual(items.map(p => p.detail), ['api.one.example', 'two.example · ep-b',
+    'two.example · ep-c', '示例供应商', 'localhost:8080', 'ep-f', 'ep-g']);
+  assert.equal(items[4].name, 'Model-A（别名）');
+  assert.equal(items[5].name, 'model-a');
+  assert.equal(items[3].id, 'ep-d');
+  assert.match(items[3].title, /示例供应商/);
+  assert.match(items[3].title, /openai-responses/);
+  assert.doesNotMatch(JSON.stringify(items), /secret|private|fragment|\/v1|https?:/);
+});
+
+test('供应商随同名模型显示，合并重复后缀，但保留原别名和不同的标注', () => {
+  const endpoint = { enabled: true, model: 'demo-v2', protocol: 'openai-responses',
+    baseUrl: 'https://gateway.example/v1', name: '示例模型', providerLabel: ' 北区 ' };
+  const items = modelOptions([
+    { ...endpoint, id: 'a', name: '示例模型（北区）' },
+    { ...endpoint, id: 'b', name: '示例模型 (South)', providerLabel: 'south' },
+    { ...endpoint, id: 'c', name: '示例模型（低延迟）' },
+    { ...endpoint, id: 'd', name: '示例模型（北区）', providerLabel: '  ' },
+    { ...endpoint, id: 'e', name: '示例模型（北区）', providerLabel: '南区' },
+  ]);
+  assert.deepEqual(items.map(p => [p.name, p.detail]), [
+    ['示例模型', '北区'], ['示例模型', 'south'], ['示例模型（低延迟）', '北区'],
+    ['示例模型（北区）', 'gateway.example'], ['示例模型（北区）', '南区'],
+  ]);
+  assert.match(items[0].title, /demo-v2/);
+  assert.match(items[1].title, /south/i);
+});
+
+test('同名同供应商保留可辨识的接口 ID，测试连接和增强都使用选中的原始 ID', async t => {
+  const p = setup(t);
+  const endpoint = { name: 'Model X', model: 'model-x', providerLabel: '同一供应商',
+    enabled: true, protocol: 'openai-chat', baseUrl: 'https://shared.example/v1' };
+  const choices = modelOptions([{ ...endpoint, id: 'ep-1', name: 'Model X（同一供应商）' },
+    { ...endpoint, id: 'ep-2' }]);
+  assert.deepEqual(choices.map(x => x.detail), ['同一供应商 · ep-1', '同一供应商 · ep-2']);
+  for (const { id } of choices) p.providers.set(id, endpoint);
+  p.config.endpointId = choices[1].id;
+  assert.equal(await p.rpc.get('testConnection')(p.config.endpointId), true);
+  assert.equal((await p.generate(draft('优化'))).action, 'replaceAll');
+  assert.deepEqual(p.calls.map(call => call.model), ['ep-2', 'ep-2']);
 });
 
 test('空草稿只打开设置，测试连接不使用草稿、不自动保存', async t => {

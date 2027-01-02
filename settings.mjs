@@ -15,10 +15,17 @@ button:disabled,fieldset:disabled{opacity:.55;cursor:default}button.primary,butt
 p{font-size:12px;color:var(--muted);margin:6px 0 0;overflow-wrap:anywhere}strong{font-weight:600}
 section{border-bottom:1px solid var(--line);padding-bottom:16px;margin-bottom:16px}
 .row,footer{display:flex;align-items:center;justify-content:space-between;gap:8px}footer{flex-wrap:wrap}
-#model{width:100%;justify-content:flex-start;min-height:36px;margin-top:8px;padding:4px 10px}
+#model{width:100%;min-height:36px;margin-top:8px;padding:4px 10px}
 svg{flex:none;width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
-.name,.meta{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;text-align:left}.name{flex:1}
-.meta{color:var(--muted);max-width:43%;font-size:12px}#picker{position:fixed;inset:88px 20px auto;margin:0;width:auto;
+.name,.meta{min-width:0;overflow-wrap:anywhere;text-align:left}
+#selected{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.meta{flex:none;color:var(--muted);max-width:44%;font-size:12px;font-weight:400}
+.meta.source{background:var(--surface);border-radius:4px;padding:1px 6px}
+#list [aria-pressed=true] .source{background:var(--bg);color:var(--accent)}
+#list button,#model{justify-content:flex-start}
+#list button svg,#model svg:last-child{margin-left:auto}
+#list [aria-pressed=true] svg{color:var(--accent)}
+#picker{position:fixed;inset:88px 20px auto;margin:0;width:auto;
  padding:4px;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:8px;box-shadow:0 6px 24px var(--line)}
 #picker:popover-open{display:flex;flex-direction:column;max-height:min(284px,calc(100dvh - 100px))}
 .search{padding:4px 8px;color:var(--muted);border-bottom:1px solid var(--line)}
@@ -40,6 +47,41 @@ textarea{display:block;border-radius:8px;border:1px solid var(--line);width:100%
 @media(forced-colors:active){#toggle,.counts :checked+span,#list [aria-pressed=true]{outline:1px solid Highlight}#toggle:before{background:ButtonText}}
 </style>`;
 
+// 同一函数嵌入沙箱运行；只保留显示和选择所需的字段，不把完整接口地址放进标题或搜索。
+/** @param {readonly (import('@zenshi/plugin-sdk').PluginProviderInfo & {providerLabel?: string})[]} providers */
+export function modelOptions(providers) {
+  const counts = new Map();
+  const items = [];
+  for (const p of providers) {
+    if (!p.enabled || !p.id || p.id !== p.id.trim() || /^(auto|group)\//i.test(p.id)) continue;
+    const alias = p.name?.trim();
+    const provider = p.providerLabel?.trim();
+    let name = alias && alias !== p.id ? alias : p.model || p.id;
+    // 只去掉别名末尾与供应商完全一致的括号，不改模型 ID 或其他备注。
+    if (provider && name === alias) {
+      const suffix = name.match(/\(([^()]+)\)$|（([^（）]+)）$/u);
+      if (suffix && (suffix[1] || suffix[2]).trim().toLowerCase() === provider.toLowerCase()) {
+        name = name.slice(0, suffix.index).trimEnd() || name;
+      }
+    }
+    let host = '';
+    if (p.baseUrl) {
+      try {
+        const url = new URL(p.baseUrl);
+        if (url.protocol === 'https:' || url.protocol === 'http:') host = url.host;
+      } catch { /* 地址无效时仍可按 ID 选择。 */ }
+    }
+    const detail = provider || host || p.id;
+    const title = [...new Set([name, detail, p.model, host, p.protocol, p.id].filter(Boolean))].join(' · ');
+    const key = JSON.stringify([name, detail]).toLowerCase();
+    counts.set(key, (counts.get(key) || 0) + 1);
+    items.push({ id: p.id, name, detail, title, key });
+  }
+  return items.map(({ key, id, name, detail, title }) => ({
+    id, name, title, detail: counts.get(key) > 1 ? detail + ' · ' + id : detail,
+  }));
+}
+
 const check = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>';
 export const settingsHtml = `${styles}
 <main lang="zh-CN">
@@ -52,7 +94,7 @@ export const settingsHtml = `${styles}
   </button>
   <div id="picker" popover="auto" aria-label="选择模型">
     <label class="search row"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></svg>
-    <input type="search" id="filter" placeholder="筛选模型…" aria-label="筛选模型" autocomplete="off"></label>
+    <input type="search" id="filter" placeholder="搜索模型或供应商…" aria-label="搜索模型或供应商" autocomplete="off"></label>
     <div id="list" aria-label="可选模型" role="group"></div><p id="none" role="status" hidden>没有匹配的模型</p>
   </div>
   <p>只用于增强，不改变聊天模型。可在 Zenshi 的模型设置中添加接口。</p>
@@ -77,8 +119,8 @@ export const settingsHtml = `${styles}
   const status = (text, error = false) => { $('status').textContent = text; $('status').dataset.error = error; };
   try {
     const [providers, config] = await Promise.all([api.getProviders(), api.getConfig()]);
-    const items = [{id:'', name:'跟随 Zenshi', model:'优先辅助模型'},
-      ...providers.filter(p => p.enabled && p.id && !/^(auto|group)\\//i.test(p.id))];
+    const items = [{id:'', name:'跟随 Zenshi', detail:'优先辅助模型', title:'跟随 Zenshi · 优先辅助模型'},
+      ...(${modelOptions})(providers)];
     let selected = items.find(p => p.id === (config.endpointId === undefined ? '' : config.endpointId));
     context.checked = config.includeRecentContext === true;
     const count = [1,2,3,4].includes(config.recentContextCount) ? config.recentContextCount : 1;
@@ -88,14 +130,11 @@ export const settingsHtml = `${styles}
       rounds.disabled = value || !context.checked;
       save.disabled = test.disabled = value || !selected;
     };
-    const label = p => p.name || p.model || p.id;
-    const labels = new Map();
-    for (const p of items) labels.set(label(p), (labels.get(label(p)) || 0) + 1);
-    const subtitle = p => labels.get(label(p)) > 1 && p.id ? p.id : [p.model !== label(p) && p.model, p.protocol].filter(Boolean).join(' · ');
     const refresh = () => {
-      $('selected').textContent = selected ? label(selected) : '原接口不可用，请重新选择';
-      $('detail').textContent = selected ? subtitle(selected) : '';
-      model.title = selected ? [label(selected),subtitle(selected),selected.id].filter(Boolean).join(' · ') : '';
+      $('selected').textContent = selected?.name ?? '原接口不可用，请重新选择';
+      $('detail').textContent = selected?.detail ?? '';
+      $('detail').classList.toggle('source', Boolean(selected?.id));
+      model.title = selected?.title ?? '';
       busy(false);
     };
     const changed = () => { refresh(); status('尚未保存'); };
@@ -104,17 +143,20 @@ export const settingsHtml = `${styles}
     for (const p of items) {
       const row = document.createElement('button');
       const name = document.createElement('span'), meta = document.createElement('span');
-      name.className = 'name'; name.textContent = label(p);
-      meta.className = 'meta'; meta.textContent = subtitle(p);
-      row.title = [...new Set([label(p), p.model, p.protocol, p.id].filter(Boolean))].join(' · ');
+      name.className = 'name'; name.textContent = p.name;
+      meta.className = p.id ? 'meta source' : 'meta'; meta.textContent = p.detail;
+      row.title = p.title;
       row.append(name,meta); row.insertAdjacentHTML('beforeend','${check}');
       row.onclick = () => { selected = p; picker.hidePopover(); changed(); model.focus(); };
       list.append(row);
     }
     const rows = Array.from(list.children);
     filter.oninput = () => {
-      const query = filter.value.toLowerCase().trim();
-      for (const row of rows) row.hidden = !row.title.toLowerCase().includes(query);
+      const terms = filter.value.trim().toLowerCase().split(/\\s+/);
+      for (const row of rows) {
+        const text = row.title.toLowerCase();
+        row.hidden = !terms.every(term => text.includes(term));
+      }
       $('none').hidden = rows.some(row => !row.hidden);
       list.scrollTop = 0;
     };
@@ -129,8 +171,9 @@ export const settingsHtml = `${styles}
       if (e.isComposing) return;
       const visible = rows.filter(row => !row.hidden);
       const i = visible.indexOf(document.activeElement);
-      if (e.key === 'Enter' && i < 0) visible[0]?.click();
-      else if (e.key === 'ArrowDown') (visible[i+1] || filter).focus();
+      if (e.key === 'Enter' && i < 0) {
+        if (filter.value.trim()) visible[0]?.click();
+      } else if (e.key === 'ArrowDown') (visible[i+1] || filter).focus();
       else if (e.key === 'ArrowUp') (i < 0 ? visible.at(-1) : visible[i-1] || filter)?.focus();
       else if (e.key === 'Escape') { picker.hidePopover(); model.focus(); }
       else return;
@@ -155,10 +198,11 @@ export const settingsHtml = `${styles}
       try {
         const confirmed = new Promise(resolve => {
           off = api.onConfigChange(c => { if (Object.keys(patch).every(k => c[k] === patch[k])) resolve(true); });
-          timer = setTimeout(() => resolve(false), 5000);
         });
         await api.setConfig(patch);
-        if (await confirmed) status('已保存，下次增强生效。');
+        // 新版会先等待写入结果，旧版仅投递消息。回执等待从 setConfig 返回后开始。
+        const timeout = new Promise(resolve => { timer = setTimeout(() => resolve(false), 5000); });
+        if (await Promise.race([confirmed, timeout])) status('已保存，下次增强生效。');
         else status('未确认保存，请重新打开设置检查。',true);
       } catch { status('保存失败，请重试。',true); }
       finally { clearTimeout(timer); off?.(); busy(false); }
